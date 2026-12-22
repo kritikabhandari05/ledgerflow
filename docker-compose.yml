@@ -68,6 +68,7 @@ services:
     command: ["migrate"]
     environment:
       DATABASE_URL: postgres://ledger:ledger@postgres:5432/ledger
+      JWT_SECRET: ${JWT_SECRET:-docker-demo-secret-please-override-me}
     depends_on:
       postgres: { condition: service_healthy }
 
