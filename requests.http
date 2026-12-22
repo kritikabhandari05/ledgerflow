@@ -1,0 +1,85 @@
+### Open in VS Code with the "REST Client" extension (humao.rest-client) and click "Send Request".
+### Run the server first:  npm run dev   (or docker compose up)
+
+@base = http://localhost:3000
+
+### 1. Get a token for Alice (dev-only endpoint)
+# @name alice
+POST {{base}}/v1/dev/token
+Content-Type: application/json
+
+{ "userId": "alice" }
+
+###
+@aliceToken = {{alice.response.body.token}}
+
+### 2. Get a token for Bob
+# @name bob
+POST {{base}}/v1/dev/token
+Content-Type: application/json
+
+{ "userId": "bob" }
+
+###
+@bobToken = {{bob.response.body.token}}
+
+### 3. Alice opens an INR account
+# @name aliceAcc
+POST {{base}}/v1/accounts
+Authorization: Bearer {{aliceToken}}
+Content-Type: application/json
+
+{ "currency": "INR" }
+
+### 4. Bob opens an INR account
+# @name bobAcc
+POST {{base}}/v1/accounts
+Authorization: Bearer {{bobToken}}
+Content-Type: application/json
+
+{ "currency": "INR" }
+
+### 5. Alice deposits ₹5,000.00 (amounts are in paise)
+POST {{base}}/v1/accounts/{{aliceAcc.response.body.id}}/deposits
+Authorization: Bearer {{aliceToken}}
+Idempotency-Key: deposit-001
+Content-Type: application/json
+
+{ "amount": "500000", "currency": "INR" }
+
+### 6. Alice sends Bob ₹125.50 — send it twice: the second reply has Idempotent-Replayed: true
+# @name tr
+POST {{base}}/v1/transfers
+Authorization: Bearer {{aliceToken}}
+Idempotency-Key: transfer-001
+Content-Type: application/json
+
+{
+  "fromAccountId": "{{aliceAcc.response.body.id}}",
+  "toAccountId": "{{bobAcc.response.body.id}}",
+  "amount": "12550",
+  "currency": "INR",
+  "reference": "dinner"
+}
+
+### 7. Poll the transfer (PENDING -> COMPLETED within milliseconds)
+GET {{base}}/v1/transfers/{{tr.response.body.id}}
+Authorization: Bearer {{aliceToken}}
+
+### 8. Alice's statement (double-entry lines with running balance)
+GET {{base}}/v1/accounts/{{aliceAcc.response.body.id}}/statement
+Authorization: Bearer {{aliceToken}}
+
+### 9. Admin reconciliation (books must balance to zero)
+# @name admin
+POST {{base}}/v1/dev/token
+Content-Type: application/json
+
+{ "userId": "ops", "role": "admin" }
+
+###
+GET {{base}}/v1/admin/reconciliation
+Authorization: Bearer {{admin.response.body.token}}
+
+### 10. Prometheus metrics
+GET {{base}}/metrics

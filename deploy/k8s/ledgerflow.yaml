@@ -1,0 +1,122 @@
+# Kubernetes manifests for the application tier.
+# Postgres and Kafka are expected to be managed services or Helm releases, e.g.:
+#   helm install pg oci://registry-1.docker.io/bitnamicharts/postgresql --set auth.username=ledger,auth.password=ledger,auth.database=ledger,primary.extendedConfiguration="wal_level=logical"
+#   helm install kafka oci://registry-1.docker.io/bitnamicharts/kafka --set listeners.client.protocol=PLAINTEXT
+# Then:  kubectl apply -f deploy/k8s/ledgerflow.yaml
+apiVersion: v1
+kind: Namespace
+metadata: { name: ledgerflow }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: ledgerflow-config, namespace: ledgerflow }
+data:
+  NODE_ENV: production
+  KAFKA_BROKERS: kafka.default.svc.cluster.local:9092
+  ENABLE_DEV_TOKENS: "false"
+  RATE_LIMIT_PER_MINUTE: "600"
+---
+apiVersion: v1
+kind: Secret
+metadata: { name: ledgerflow-secrets, namespace: ledgerflow }
+type: Opaque
+stringData:   # replace before applying (or use sealed-secrets / external-secrets)
+  DATABASE_URL: postgres://ledger:ledger@pg-postgresql.default.svc.cluster.local:5432/ledger
+  JWT_SECRET: change-me-to-a-long-random-value-0123456789
+---
+apiVersion: batch/v1
+kind: Job
+metadata: { name: ledgerflow-migrate, namespace: ledgerflow }
+spec:
+  backoffLimit: 3
+  template:
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: migrate
+          image: ghcr.io/YOUR_GITHUB_USERNAME/ledgerflow:latest
+          args: ["migrate"]
+          envFrom: [{ configMapRef: { name: ledgerflow-config } }, { secretRef: { name: ledgerflow-secrets } }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: api, namespace: ledgerflow }
+spec:
+  replicas: 2
+  selector: { matchLabels: { app: api } }
+  template:
+    metadata:
+      labels: { app: api }
+      annotations: { prometheus.io/scrape: "true", prometheus.io/port: "3000" }
+    spec:
+      containers:
+        - name: api
+          image: ghcr.io/YOUR_GITHUB_USERNAME/ledgerflow:latest
+          args: ["api"]
+          ports: [{ containerPort: 3000 }]
+          envFrom: [{ configMapRef: { name: ledgerflow-config } }, { secretRef: { name: ledgerflow-secrets } }]
+          readinessProbe: { httpGet: { path: /readyz, port: 3000 }, periodSeconds: 5 }
+          livenessProbe: { httpGet: { path: /healthz, port: 3000 }, periodSeconds: 10 }
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { cpu: 500m, memory: 256Mi }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: api, namespace: ledgerflow }
+spec:
+  selector: { app: api }
+  ports: [{ port: 80, targetPort: 3000 }]
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata: { name: api, namespace: ledgerflow }
+spec:
+  scaleTargetRef: { apiVersion: apps/v1, kind: Deployment, name: api }
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource: { name: cpu, target: { type: Utilization, averageUtilization: 70 } }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: worker, namespace: ledgerflow }
+spec:
+  replicas: 2   # safe: SKIP LOCKED relay + Kafka consumer groups + idempotent consumers
+  selector: { matchLabels: { app: worker } }
+  template:
+    metadata:
+      labels: { app: worker }
+      annotations: { prometheus.io/scrape: "true", prometheus.io/port: "9464" }
+    spec:
+      containers:
+        - name: worker
+          image: ghcr.io/YOUR_GITHUB_USERNAME/ledgerflow:latest
+          args: ["worker"]
+          envFrom: [{ configMapRef: { name: ledgerflow-config } }, { secretRef: { name: ledgerflow-secrets } }]
+          livenessProbe: { httpGet: { path: /healthz, port: 9464 }, periodSeconds: 10 }
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { cpu: 500m, memory: 256Mi }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: risk, namespace: ledgerflow }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: risk } }
+  template:
+    metadata:
+      labels: { app: risk }
+      annotations: { prometheus.io/scrape: "true", prometheus.io/port: "9464" }
+    spec:
+      containers:
+        - name: risk
+          image: ghcr.io/YOUR_GITHUB_USERNAME/ledgerflow:latest
+          args: ["risk"]
+          envFrom: [{ configMapRef: { name: ledgerflow-config } }, { secretRef: { name: ledgerflow-secrets } }]
+          livenessProbe: { httpGet: { path: /healthz, port: 9464 }, periodSeconds: 10 }
+          resources:
+            requests: { cpu: 50m, memory: 96Mi }
+            limits: { cpu: 300m, memory: 192Mi }

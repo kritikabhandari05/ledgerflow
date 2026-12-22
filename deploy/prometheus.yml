@@ -1,0 +1,9 @@
+global:
+  scrape_interval: 5s
+scrape_configs:
+  - job_name: api
+    static_configs: [{ targets: ["api:3000"] }]
+  - job_name: worker
+    dns_sd_configs: [{ names: ["worker"], type: A, port: 9464 }]   # finds every scaled replica
+  - job_name: risk
+    static_configs: [{ targets: ["risk:9464"] }]
