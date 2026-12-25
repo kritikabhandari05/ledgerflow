@@ -22,8 +22,13 @@ export class PgDb implements Db {
   readonly kind = "postgres" as const;
   private pool: pg.Pool;
 
-  constructor(url: string, max = 20) {
+  constructor(url: string, max = 20, onError: (err: Error) => void = () => {}) {
     this.pool = new pg.Pool({ connectionString: url, max });
+    // When Postgres restarts, open connections emit "error". Node exits on an
+    // "error" event nobody listens to, so without these the whole service would
+    // die. The pool drops broken connections and opens new ones by itself.
+    this.pool.on("error", onError);
+    this.pool.on("connect", (client) => client.on("error", onError));
   }
 
   async query<T>(sql: string, params: unknown[] = []) {
@@ -109,7 +114,7 @@ export class PgliteDb implements Db {
   }
 }
 
-export async function connect(databaseUrl: string, pgliteDir?: string): Promise<Db> {
-  if (databaseUrl) return new PgDb(databaseUrl);
+export async function connect(databaseUrl: string, pgliteDir?: string, onError?: (err: Error) => void): Promise<Db> {
+  if (databaseUrl) return new PgDb(databaseUrl, undefined, onError);
   return PgliteDb.create(pgliteDir);
 }

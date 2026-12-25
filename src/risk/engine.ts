@@ -11,11 +11,11 @@ export interface RiskConfig {
 
 export interface RiskInput {
   amount: bigint;
-  /** transfers by the same owner in the last 60 s (excluding this one) */
+  /** transfers by the same owner within 60 s of this one (excluding this one) */
   recentCount: number;
-  /** approved amount by the same owner in the last 24 h (excluding this one) */
+  /** approved amount by the same owner within 24 h of this one (excluding this one) */
   dailyApprovedAmount: bigint;
-  /** age of the source account in seconds */
+  /** age of the source account, in seconds, when the transfer was requested */
   sourceAccountAgeSec: number;
 }
 

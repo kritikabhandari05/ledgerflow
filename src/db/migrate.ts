@@ -99,6 +99,28 @@ CREATE TABLE IF NOT EXISTS risk_activity (
 CREATE INDEX IF NOT EXISTS risk_activity_owner_idx ON risk_activity (owner_id, created_at DESC);
 `,
   },
+  {
+    // Refunds, and risk history dated by when the transfer was requested.
+    id: 2,
+    sql: `
+ALTER TABLE transfers DROP CONSTRAINT IF EXISTS transfers_kind_check;
+ALTER TABLE transfers ADD CONSTRAINT transfers_kind_check CHECK (kind IN ('transfer', 'deposit', 'refund'));
+
+-- A refund is its own transfer row that points at the transfer it reverses.
+ALTER TABLE transfers ADD COLUMN IF NOT EXISTS refund_of UUID REFERENCES transfers (id);
+ALTER TABLE transfers ADD CONSTRAINT refund_points_to_original CHECK ((kind = 'refund') = (refund_of IS NOT NULL));
+CREATE INDEX IF NOT EXISTS transfers_refund_of_idx ON transfers (refund_of) WHERE refund_of IS NOT NULL;
+
+-- Running total refunded so far. The CHECK makes over-refunding impossible even if the code has a bug.
+ALTER TABLE transfers ADD COLUMN IF NOT EXISTS refunded_amount BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE transfers ADD CONSTRAINT refund_within_original CHECK (refunded_amount BETWEEN 0 AND amount);
+
+ALTER TABLE risk_activity ADD COLUMN IF NOT EXISTS requested_at TIMESTAMPTZ NOT NULL DEFAULT now();
+UPDATE risk_activity SET requested_at = created_at;
+DROP INDEX IF EXISTS risk_activity_owner_idx;
+CREATE INDEX IF NOT EXISTS risk_activity_owner_requested_idx ON risk_activity (owner_id, requested_at DESC);
+`,
+  },
 ];
 
 export async function migrate(db: Db): Promise<void> {

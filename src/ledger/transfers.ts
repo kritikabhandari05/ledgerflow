@@ -1,17 +1,18 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { Db, Queryable } from "../db/db.js";
-import { badRequest, notFound, unprocessable } from "../errors.js";
+import { badRequest, conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { TOPICS, type TransferRequested, type TransferSettled } from "../events/types.js";
 import { metrics } from "../metrics.js";
 import { toBig } from "../money.js";
 import { getOwnedAccount, getAccount, systemAccount, toAccount } from "./accounts.js";
 import { enqueue } from "./outbox.js";
 
+export type TransferKind = "transfer" | "deposit" | "refund";
 export type TransferStatus = "PENDING" | "COMPLETED" | "REJECTED" | "FAILED";
 
 export interface Transfer {
   id: string;
-  kind: "transfer" | "deposit";
+  kind: TransferKind;
   ownerId: string;
   fromAccountId: string;
   toAccountId: string;
@@ -20,13 +21,17 @@ export interface Transfer {
   status: TransferStatus;
   failureReason: string | null;
   reference: string | null;
+  /** For a refund: the transfer it reverses. */
+  refundOf: string | null;
+  /** How much of this transfer has been refunded so far. */
+  refundedAmount: bigint;
   createdAt: string;
   updatedAt: string;
 }
 
 interface TransferRow {
   id: string;
-  kind: "transfer" | "deposit";
+  kind: TransferKind;
   owner_id: string;
   from_account_id: string;
   to_account_id: string;
@@ -35,6 +40,8 @@ interface TransferRow {
   status: TransferStatus;
   failure_reason: string | null;
   reference: string | null;
+  refund_of: string | null;
+  refunded_amount: unknown;
   created_at: unknown;
   updated_at: unknown;
 }
@@ -50,6 +57,8 @@ const toTransfer = (r: TransferRow): Transfer => ({
   status: r.status,
   failureReason: r.failure_reason,
   reference: r.reference,
+  refundOf: r.refund_of,
+  refundedAmount: toBig(r.refunded_amount),
   createdAt: new Date(r.created_at as string).toISOString(),
   updatedAt: new Date(r.updated_at as string).toISOString(),
 });
@@ -64,6 +73,8 @@ export const transferJson = (t: Transfer) => ({
   status: t.status,
   failureReason: t.failureReason,
   reference: t.reference,
+  refundOf: t.refundOf,
+  refundedAmount: t.refundedAmount.toString(),
   createdAt: t.createdAt,
   updatedAt: t.updatedAt,
 });
@@ -171,7 +182,8 @@ export async function requestTransfer(q: Queryable, ownerId: string, req: Transf
     amount: req.amount.toString(),
     currency: req.currency,
   };
-  await enqueue(q, TOPICS.transferRequested, id, "transfer.requested", data);
+  // Keyed by owner, so Kafka keeps one user's requests in order for the velocity rule.
+  await enqueue(q, TOPICS.transferRequested, ownerId, "transfer.requested", data);
   return { status: 202, body: transferJson(toTransfer(rows[0]!)) };
 }
 
@@ -202,13 +214,96 @@ export async function deposit(
 }
 
 /**
+ * Refunds all or part of a completed transfer. The receiver gives the money
+ * back, so only the owner of the receiving account may call this.
+ *
+ * A refund is a new transfer in the opposite direction; the original entries
+ * are never edited. It is posted synchronously and skips the risk engine: it
+ * can only return money to where it came from, up to the original amount.
+ *
+ * The original row is locked before checking how much is left. Two refunds
+ * arriving together therefore run one after the other, and the second one
+ * sees the first one's total. A CHECK constraint backs this up.
+ */
+export async function refundTransfer(
+  q: Queryable,
+  callerId: string,
+  transferId: string,
+  requested: bigint | undefined, // undefined = everything that is left
+  reason?: string,
+): Promise<HttpResult> {
+  const original = await getTransferAsParty(q, transferId, callerId, { lock: true });
+  const receiver = (await getAccount(q, original.toAccountId))!;
+  if (receiver.ownerId !== callerId) throw forbidden("only the receiver of a transfer can refund it");
+  if (original.kind !== "transfer") throw conflict("not_refundable", `a ${original.kind} can't be refunded`);
+  if (original.status !== "COMPLETED") throw conflict("not_refundable", `transfer is ${original.status}, not COMPLETED`);
+
+  const remaining = original.amount - original.refundedAmount;
+  if (remaining === 0n) throw conflict("already_refunded", "transfer is already fully refunded");
+  const amount = requested ?? remaining;
+  if (amount > remaining) {
+    throw unprocessable("refund_exceeds_remaining", `only ${remaining} of ${original.amount} can still be refunded`);
+  }
+
+  const id = randomUUID();
+  await q.query(
+    `INSERT INTO transfers (id, kind, owner_id, from_account_id, to_account_id, amount, currency, status, reference, refund_of)
+     VALUES ($1, 'refund', $2, $3, $4, $5, $6, 'PENDING', $7, $8)`,
+    [id, callerId, original.toAccountId, original.fromAccountId, amount.toString(), original.currency, reason ?? null, original.id],
+  );
+  if ((await postTransfer(q, id)) !== "COMPLETED") {
+    // Rolls everything back, including the idempotency key, so the same request can be retried after a top-up.
+    throw unprocessable("insufficient_funds", "the receiving account no longer holds enough to refund this");
+  }
+  await q.query("UPDATE transfers SET refunded_amount = refunded_amount + $2, updated_at = now() WHERE id = $1", [
+    original.id,
+    amount.toString(),
+  ]);
+  return { status: 201, body: transferJson((await getTransfer(q, id))!) };
+}
+
+/** Loads a transfer if `userId` sent or received it. Anyone else gets a 404, so ids don't leak. */
+async function getTransferAsParty(q: Queryable, id: string, userId: string, opts = { lock: false }): Promise<Transfer> {
+  const { rows } = await q.query<TransferRow>(
+    `SELECT t.* FROM transfers t
+      WHERE t.id = $1
+        AND EXISTS (SELECT 1 FROM accounts a WHERE a.id IN (t.from_account_id, t.to_account_id) AND a.owner_id = $2)
+      ${opts.lock ? "FOR UPDATE OF t" : ""}`,
+    [id, userId],
+  );
+  if (!rows[0]) throw notFound("transfer");
+  return toTransfer(rows[0]);
+}
+
+/** Refund history of a transfer, visible to both its sender and its receiver. */
+export async function listRefunds(q: Queryable, userId: string, transferId: string) {
+  const original = await getTransferAsParty(q, transferId, userId);
+  const { rows } = await q.query<TransferRow>("SELECT * FROM transfers WHERE refund_of = $1 ORDER BY created_at, id", [
+    original.id,
+  ]);
+  const refundable = original.kind === "transfer" && original.status === "COMPLETED";
+  return {
+    transferId: original.id,
+    amount: original.amount.toString(),
+    refundedAmount: original.refundedAmount.toString(),
+    remainingAmount: (refundable ? original.amount - original.refundedAmount : 0n).toString(),
+    items: rows.map((r) => transferJson(toTransfer(r))),
+  };
+}
+
+/**
  * Posts a PENDING transfer to the ledger. Must run inside a transaction.
  *
  * Correctness under concurrency:
  *  1. The transfer row is locked first (FOR UPDATE) so two workers can't
  *     post it twice; a non-PENDING transfer is returned unchanged.
  *  2. Both account rows are locked in a deterministic order (by id), which
- *     prevents deadlocks between A→B and B→A transfers.
+ *     prevents deadlocks between A→B and B→A transfers. The lock is
+ *     FOR NO KEY UPDATE, not FOR UPDATE: inserting a transfer row already
+ *     takes FOR KEY SHARE on both accounts (foreign key check). Two deposits
+ *     would each hold that lock on the shared system account and then wait
+ *     for each other to upgrade. NO KEY UPDATE doesn't conflict with
+ *     KEY SHARE, but still blocks every other writer.
  *  3. The balance check and the balance update happen under those locks,
  *     so concurrent debits can't overdraw the account. The CHECK constraint
  *     on accounts is a final database-level safety net.
@@ -223,7 +318,7 @@ export async function postTransfer(q: Queryable, transferId: string): Promise<Tr
   if (t.status !== "PENDING") return t.status;
 
   const { rows: aRows } = await q.query(
-    "SELECT * FROM accounts WHERE id = ANY($1::uuid[]) ORDER BY id FOR UPDATE",
+    "SELECT * FROM accounts WHERE id = ANY($1::uuid[]) ORDER BY id FOR NO KEY UPDATE",
     [[t.fromAccountId, t.toAccountId]],
   );
   const accounts = aRows.map((r) => toAccount(r as unknown as Parameters<typeof toAccount>[0]));

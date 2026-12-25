@@ -8,7 +8,8 @@ export type Currency = (typeof SUPPORTED_CURRENCIES)[number];
  * live in memory as BigInt. Floats are never used for money: 0.1 + 0.2 !== 0.3.
  */
 export function parseAmount(v: unknown): bigint {
-  const s = typeof v === "number" ? String(v) : v;
+  // Above 2^53 a JSON number has already lost precision, so only strings are safe there.
+  const s = typeof v === "number" && Number.isSafeInteger(v) ? String(v) : v;
   if (typeof s !== "string" || !/^[1-9]\d{0,17}$/.test(s)) {
     throw badRequest("amount must be a positive integer number of minor units, e.g. \"125050\"");
   }

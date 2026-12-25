@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { formatMinor, parseAmount } from "../src/money.js";
 import { evaluate } from "../src/risk/engine.js";
+import { isTransient } from "../src/errors.js";
 import { InMemoryBus } from "../src/events/bus.js";
+import { parseEnvelope } from "../src/events/kafka.js";
 
 describe("money", () => {
   it("parses minor units as bigint", () => {
@@ -12,6 +14,10 @@ describe("money", () => {
 
   it.each(["0", "-5", "12.5", "1e3", "abc", "", "007"])("rejects %s", (v) => {
     expect(() => parseAmount(v)).toThrow();
+  });
+
+  it("rejects JSON numbers too large to be exact", () => {
+    expect(() => parseAmount(9007199254740993)).toThrow();
   });
 
   it("formats for humans", () => {
@@ -57,5 +63,21 @@ describe("in-memory bus", () => {
     expect(a).toEqual(["e1"]);
     expect(attempts).toBe(5);
     expect(bus.deadLetters.map((m) => m.topic)).toEqual(["t.dlq"]);
+  });
+});
+
+describe("kafka messages", () => {
+  it("reads a valid event", () => {
+    const e = { id: "e1", type: "x", occurredAt: "", data: { a: 1 } };
+    expect(parseEnvelope(Buffer.from(JSON.stringify(e)))).toEqual(e);
+  });
+  it.each(["{not json", "", "null", "42", "{}", '{"id":"e1"}'])("treats %j as unreadable", (v) => {
+    expect(parseEnvelope(Buffer.from(v))).toBeNull();
+  });
+  it("tells a database outage from a bad message", () => {
+    expect(isTransient(Object.assign(new Error("x"), { code: "ECONNREFUSED" }))).toBe(true);
+    expect(isTransient(new Error("Connection terminated unexpectedly"))).toBe(true);
+    expect(isTransient(Object.assign(new Error("x"), { code: "23505" }))).toBe(false);
+    expect(isTransient(new Error("transfer not found"))).toBe(false);
   });
 });

@@ -17,7 +17,8 @@
     "migrate": "tsx src/main.ts migrate",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "bench": "node loadtest/bench.mjs"
   },
   "license": "MIT",
   "dependencies": {

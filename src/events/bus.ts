@@ -17,6 +17,8 @@ export interface OutgoingMessage {
 export interface EventBus {
   publish(messages: OutgoingMessage[]): Promise<void>;
   subscribe(topic: string, group: string, handler: Handler): Promise<void>;
+  /** False once a consumer has stopped for good, so health checks can trigger a restart. */
+  healthy(): boolean;
   close(): Promise<void>;
 }
 
@@ -95,6 +97,10 @@ export class InMemoryBus implements EventBus {
   idle(): Promise<void> {
     if (this.inflight === 0) return Promise.resolve();
     return new Promise((r) => this.idleWaiters.push(r));
+  }
+
+  healthy() {
+    return true;
   }
 
   async close() {}

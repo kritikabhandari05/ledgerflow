@@ -21,21 +21,29 @@ export async function handleTransferRequested(db: Db, cfg: RiskConfig, event: Ev
       metrics.eventsConsumed.inc({ consumer: RISK_CONSUMER, outcome: "duplicate" });
       return;
     }
+    // One user's decisions are made one at a time. Without this, two risk
+    // workers could both read the same count and both approve.
+    await q.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [`risk:${data.ownerId}`]);
     const amount = BigInt(data.amount);
+    // Time windows are measured from when the user asked, not from when we got
+    // round to it. Otherwise a backlog after an outage looks like a burst.
+    const at = event.occurredAt;
     const recent = await q.query<{ n: unknown }>(
       `SELECT count(*) AS n FROM risk_activity
-        WHERE owner_id = $1 AND created_at > now() - interval '60 seconds'`,
-      [data.ownerId],
+        WHERE owner_id = $1 AND requested_at > $2::timestamptz - interval '60 seconds'
+          AND requested_at < $2::timestamptz + interval '60 seconds'`,
+      [data.ownerId, at],
     );
     const daily = await q.query<{ total: unknown }>(
       `SELECT COALESCE(SUM(amount), 0) AS total FROM risk_activity
         WHERE owner_id = $1 AND currency = $2 AND decision = 'APPROVED'
-          AND created_at > now() - interval '24 hours'`,
-      [data.ownerId, data.currency],
+          AND requested_at > $3::timestamptz - interval '24 hours'
+          AND requested_at < $3::timestamptz + interval '24 hours'`,
+      [data.ownerId, data.currency, at],
     );
     const acct = await q.query<{ age: unknown }>(
-      "SELECT EXTRACT(EPOCH FROM (now() - created_at)) AS age FROM accounts WHERE id = $1",
-      [data.fromAccountId],
+      "SELECT EXTRACT(EPOCH FROM ($2::timestamptz - created_at)) AS age FROM accounts WHERE id = $1",
+      [data.fromAccountId, at],
     );
     const result = evaluate(
       {
@@ -47,9 +55,9 @@ export async function handleTransferRequested(db: Db, cfg: RiskConfig, event: Ev
       cfg,
     );
     await q.query(
-      `INSERT INTO risk_activity (transfer_id, owner_id, amount, currency, decision, reasons)
-       VALUES ($1, $2, $3, $4, $5, $6::jsonb) ON CONFLICT DO NOTHING`,
-      [data.transferId, data.ownerId, data.amount, data.currency, result.decision, JSON.stringify(result.reasons)],
+      `INSERT INTO risk_activity (transfer_id, owner_id, amount, currency, decision, reasons, requested_at)
+       VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::timestamptz) ON CONFLICT DO NOTHING`,
+      [data.transferId, data.ownerId, data.amount, data.currency, result.decision, JSON.stringify(result.reasons), at],
     );
     const decision: RiskDecision = { transferId: data.transferId, ...result };
     await enqueue(q, TOPICS.riskDecision, data.transferId, "risk.decision", decision);

@@ -17,7 +17,9 @@ import { reconcile } from "../ledger/reconciliation.js";
 import {
   deposit,
   getTransfer,
+  listRefunds,
   listTransfers,
+  refundTransfer,
   requestHash,
   requestTransfer,
   transferJson,
@@ -51,6 +53,10 @@ const transferBody = z.object({
   currency,
   reference: z.string().max(140).optional(),
 });
+const refundBody = z.object({
+  amount: z.union([z.string(), z.number()]).optional(),
+  reason: z.string().max(140).optional(),
+});
 
 function send(reply: FastifyReply, r: HttpResult) {
   if (r.replayed) reply.header("Idempotent-Replayed", "true");
@@ -69,14 +75,16 @@ export async function buildApp(db: Db, cfg: Config): Promise<FastifyInstance> {
   await app.register(rateLimit, {
     max: cfg.RATE_LIMIT_PER_MINUTE,
     timeWindow: "1 minute",
+    // The token is verified, not just decoded: otherwise anyone could forge a
+    // token naming another user and use up that user's quota.
     // Per user when authenticated, per IP otherwise. Swap in a Redis store
     // (`redis` option) to share limits across API replicas.
     keyGenerator: (req) => {
       try {
         const token = req.headers.authorization?.split(" ")[1];
-        if (token) return `u:${(app.jwt.decode(token) as User | null)?.sub ?? req.ip}`;
+        if (token) return `u:${app.jwt.verify<User>(token).sub}`;
       } catch {
-        /* fall through */
+        /* invalid token: limit by IP */
       }
       return `ip:${req.ip}`;
     },
@@ -192,6 +200,20 @@ export async function buildApp(db: Db, cfg: Config): Promise<FastifyInstance> {
     const limit = Math.min(Math.max(Number(req.query.limit ?? 50) || 50, 1), 200);
     return { items: (await listTransfers(db, req.user.sub, limit)).map(transferJson) };
   });
+
+  app.post<{ Params: { id: string } }>("/v1/transfers/:id/refunds", { preHandler: auth }, async (req, reply) => {
+    const id = uuid.parse(req.params.id);
+    const body = refundBody.parse(req.body ?? {});
+    const amount = body.amount === undefined ? undefined : parseAmount(body.amount);
+    const result = await withIdempotency(db, req.user.sub, idemKey(req), requestHash(`refund:${id}`, body), (q) =>
+      refundTransfer(q, req.user.sub, id, amount, body.reason),
+    );
+    return send(reply, result);
+  });
+
+  app.get<{ Params: { id: string } }>("/v1/transfers/:id/refunds", { preHandler: auth }, async (req) =>
+    listRefunds(db, req.user.sub, uuid.parse(req.params.id)),
+  );
 
   // ------------------------------------------------------------ admin
   app.get("/v1/admin/reconciliation", { preHandler: admin }, async () => reconcile(db));

@@ -66,6 +66,18 @@ Content-Type: application/json
 GET {{base}}/v1/transfers/{{tr.response.body.id}}
 Authorization: Bearer {{aliceToken}}
 
+### 7b. Bob refunds part of it (only the receiver can). Leave out "amount" to refund everything that's left
+POST {{base}}/v1/transfers/{{tr.response.body.id}}/refunds
+Authorization: Bearer {{bobToken}}
+Idempotency-Key: refund-001
+Content-Type: application/json
+
+{ "amount": "5000", "reason": "one dish was cancelled" }
+
+### 7c. Refund history: how much has been refunded and how much is left
+GET {{base}}/v1/transfers/{{tr.response.body.id}}/refunds
+Authorization: Bearer {{aliceToken}}
+
 ### 8. Alice's statement (double-entry lines with running balance)
 GET {{base}}/v1/accounts/{{aliceAcc.response.body.id}}/statement
 Authorization: Bearer {{aliceToken}}

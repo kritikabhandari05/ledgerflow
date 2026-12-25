@@ -24,7 +24,9 @@ const cfg = loadConfig();
 const log = pino({ level: cfg.LOG_LEVEL });
 
 async function main() {
-  const db = await connect(cfg.DATABASE_URL, cfg.PGLITE_DIR);
+  const db = await connect(cfg.DATABASE_URL, cfg.PGLITE_DIR, (err) =>
+    log.warn({ err: err.message }, "database connection lost; reconnecting"),
+  );
   log.info({ db: db.kind, role }, "starting");
   if (role === "migrate" || role === "all" || db.kind === "pglite") await migrate(db);
   if (role === "migrate") {
@@ -63,11 +65,16 @@ async function main() {
     const port = Number(process.env.METRICS_PORT ?? 9464);
     const srv = createServer(async (req, res) => {
       if (req.url === "/metrics") {
-        if (role === "worker") metrics.outboxPending.set(await pendingOutbox(db));
+        if (role === "worker") {
+          const pending = await pendingOutbox(db).catch(() => null); // keep serving metrics if the database is down
+          if (pending !== null) metrics.outboxPending.set(pending);
+        }
         res.setHeader("Content-Type", registry.contentType);
         res.end(await registry.metrics());
       } else {
-        res.end(JSON.stringify({ ok: true, role }));
+        const ok = bus.healthy();
+        res.statusCode = ok ? 200 : 503; // a dead consumer fails the liveness probe and gets restarted
+        res.end(JSON.stringify({ ok, role }));
       }
     }).listen(port);
     closers.push(() => new Promise((r) => srv.close(() => r(undefined))));

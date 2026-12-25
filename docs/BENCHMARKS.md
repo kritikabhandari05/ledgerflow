@@ -1,28 +1,39 @@
 # Benchmarks
 
-Fill this in from **your own** runs. Resume numbers must be reproducible.
+Everything between the two markers below is written by `npm run bench`, so the numbers always come from a real run on the machine named there.
 
-## Setup
-1. In `.env`, set `RATE_LIMIT_PER_MINUTE=1000000`.
-2. `docker compose up --build -d`
-3. Open Grafana at http://localhost:3001 → ledgerflow dashboard.
+<!-- bench:start -->
+_Not measured yet. Run `npm run bench`._
+<!-- bench:end -->
 
-## Run
+## How to run it
+
+Start Docker Desktop, then:
+
 ```bash
-docker run --rm -i -e BASE_URL=http://host.docker.internal:3000 -e USERS=50 grafana/k6 run - < loadtest/transfers.js
+npm run bench                    # 50 users, about 6 minutes plus the first image build
+node loadtest/bench.mjs 100      # the same with 100 users
 ```
 
-| Metric (from k6 summary) | Value |
-|---|---|
-| Machine (CPU / RAM / OS) | |
-| Virtual users | |
-| `http_reqs` (req/s) | |
-| `create_transfer` p95 / p99 | |
-| `transfer_settle_ms` p95 (request → COMPLETED, through Kafka) | |
-| `transfers_completed` | |
-| Errors (`http_req_failed`) | |
+It works the same in PowerShell, macOS and Linux. The script:
 
-After the run, call `GET /v1/admin/reconciliation` with an admin token. It must return `"ok": true`. Mention this in interviews: "after N thousand transfers under load, the books still reconciled to zero."
+1. stops your normal stack (its data is kept) and starts a separate, empty one called `ledgerflow-bench`
+2. raises the rate limit and the risk limits for that stack only, because the defaults (5 transfers per user per minute) would reject almost everything
+3. sends 50 deposits at the same instant
+4. runs `loadtest/transfers.js` three times
+5. runs reconciliation, and saves the results only if the books balance
+6. deletes the benchmark stack
 
-## Scaling experiment (good interview story)
-Run the same test with `docker compose up --scale worker=1` and then `--scale worker=3`. Compare `transfer_settle_ms` and the outbox lag panel.
+## Reading the results
+
+- **Create transfer** is the time until the API answers `202 PENDING`.
+- **Request to COMPLETED** is the whole saga: outbox, Kafka, risk, outbox, Kafka, ledger. Each of the two outbox trips waits for the next poll (`OUTBOX_POLL_MS`, 100 ms), so roughly 100 to 200 ms of it is polling, not work.
+- **Requests per second** includes the status polling that each user does while waiting. Each user also pauses 0.2 s between transfers, so this is not the system's maximum.
+- Quote the middle run, and say that k6 shared the CPU with the system under test.
+
+## Experiments
+
+Change one thing, run it again and compare:
+
+- `OUTBOX_POLL_MS=20` in `.env`: how much of the settle time was waiting for the relay?
+- `node loadtest/bench.mjs 200`: which number gets worse first?
